@@ -13,7 +13,7 @@ paths with spaces. Relative paths resolve against the pane’s current directory
 
 ## Install
 
-Requires tmux 3.4+ and Python 3.10+ with `curses`. The Nix package supplies its runtime
+Requires tmux 3.4+ and Python 3.10+. The Nix package supplies its runtime
 dependencies. For TPM or manual installs, make sure `python3` is on tmux’s `PATH`.
 
 - **Copy:** `wl-copy` on Wayland, `xclip` on X11, or `pbcopy` on macOS. Without a helper,
@@ -74,6 +74,8 @@ Set these options before loading the plugin. The default keys are `f` and `F`.
 set -g @link-picker-open-key f
 set -g @link-picker-copy-key F
 set -g @link-picker-opener helium-open
+set -g @link-picker-hint-fg '#292522'
+set -g @link-picker-hint-bg '#EBC06D'
 ```
 
 Use `off` to skip a binding. The opener must be an executable, not a shell command.

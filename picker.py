@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-import curses
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import termios
+import tty
 from itertools import product
 from pathlib import Path
 from unicodedata import combining, east_asian_width
+
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
+UNSAFE_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
 URL = re.compile(r"^(?:https?://|file:///)", re.IGNORECASE)
 TARGET = re.compile(
@@ -138,15 +143,19 @@ def bind(script):
 
 
 def popup(mode, client, pane, script):
-    width, height = tmux(
-        "display-message",
-        "-p",
-        "-t",
-        pane,
-        "#{pane_width} #{pane_height}",
-        capture_output=True,
-        text=True,
-    ).stdout.split()
+    width, height, style = (
+        tmux(
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{pane_width} #{pane_height} #{window-active-style}",
+            capture_output=True,
+            text=True,
+        )
+        .stdout.rstrip("\n")
+        .split(maxsplit=2)
+    )
     tmux(
         "display-popup",
         "-c",
@@ -155,6 +164,8 @@ def popup(mode, client, pane, script):
         pane,
         "-E",
         "-B",
+        "-s",
+        style,
         "-x",
         "#{popup_pane_left}",
         "-y",
@@ -202,49 +213,70 @@ def hint_positions(rows, targets, width):
                 break
 
 
-def choose(screen, rows, targets):
-    try:
-        curses.curs_set(0)
-    except curses.error:
-        pass
-    highlight = curses.A_REVERSE | curses.A_BOLD
-    if curses.has_colors():
-        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
-        highlight = curses.color_pair(1) | curses.A_BOLD
+def styled_text(line):
+    parts = []
+    end = 0
+    for match in SGR.finditer(line):
+        parts.extend((UNSAFE_TEXT.sub("", line[end : match.start()]), match[0]))
+        end = match.end()
+    parts.append(UNSAFE_TEXT.sub("", line[end:]))
+    return "".join(parts)
+
+
+def hint_style(foreground, background):
+    colors = []
+    for value, code, fallback in ((foreground, 38, 30), (background, 48, 43)):
+        if HEX_COLOR.fullmatch(value):
+            rgb = ";".join(str(int(value[i : i + 2], 16)) for i in (1, 3, 5))
+            colors.append(f"{code};2;{rgb}")
+        else:
+            colors.append(str(fallback))
+    return f"\x1b[0;1;{';'.join(colors)}m"
+
+
+def pane_frame(styled_rows):
+    # tmux emits style changes across rows, not a fresh style per row.
+    return ["\x1b[0m\x1b[2J"] + [
+        f"\x1b[{row};1H{styled_text(line)}" for row, line in enumerate(styled_rows, 1)
+    ]
+
+
+def choose(rows, styled_rows, targets, highlight):
+    fd = sys.stdin.fileno()
+    settings = termios.tcgetattr(fd)
     typed = ""
-    while True:
-        height, width = screen.getmaxyx()
-        visible = [item for item in targets if item[0] < height and item[1] < width]
-        hints = list(hint_positions(rows, visible, width))
-        screen.erase()
-        for row, line in enumerate(rows[:height]):
-            try:
-                screen.addnstr(row, 0, line, width)
-            except curses.error:
-                pass
-        for key, row, col, _, _ in hints:
-            if key.startswith(typed):
-                try:
-                    screen.addstr(row, col, f"[{key}]", highlight)
-                except curses.error:
-                    pass
-        screen.refresh()
-        key = screen.get_wch()
-        if key == curses.KEY_RESIZE:
-            typed = ""
-        elif key == "\x1b":
-            return None
-        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-            typed = typed[:-1]
-        elif isinstance(key, str) and key.isascii() and key.isalpha():
-            attempt = typed + key.lower()
-            for hint, _, _, label, target in hints:
-                if hint == attempt:
-                    return label, target
-            if any(hint.startswith(attempt) for hint, *_ in hints):
-                typed = attempt
-            else:
-                typed = ""
+    base = pane_frame(styled_rows)
+    try:
+        tty.setraw(fd)
+        sys.stdout.write("\x1b[?25l\x1b[?7l")
+        while True:
+            width, height = os.get_terminal_size(fd)
+            visible = [item for item in targets if item[0] < height and item[1] < width]
+            hints = list(hint_positions(rows, visible, width))
+            badges = [
+                f"\x1b[{row + 1};{col + 1}H{highlight}[{key}]\x1b[0m"
+                for key, row, col, _, _ in hints
+                if key.startswith(typed)
+            ]
+            sys.stdout.write("".join(base[: height + 1] + badges))
+            sys.stdout.flush()
+            key = os.read(fd, 1)
+            if key in (b"", b"\x1b", b"\x03"):
+                return None
+            if key in (b"\x7f", b"\b"):
+                typed = typed[:-1]
+            elif key.isalpha():
+                attempt = typed + key.decode("ascii").lower()
+                for hint, _, _, label, target in hints:
+                    if hint == attempt:
+                        return label, target
+                typed = (
+                    attempt
+                    if any(hint.startswith(attempt) for hint, *_ in hints)
+                    else ""
+                )
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, settings)
 
 
 def copy(label):
@@ -295,13 +327,14 @@ def pick(mode, pane):
             .split("\n")
         )
 
-    rows = capture("-pN")
+    styled_rows = capture("-peN")
+    rows = [SGR.sub("", styled_text(line)) for line in styled_rows]
     targets = list(visible_targets(rows, capture("-pJ"), Path.cwd()))
     if not targets:
         notify("Link picker: no links or existing paths found")
         return
-    curses.set_escdelay(25)
-    selected = curses.wrapper(choose, rows, targets)
+    highlight = hint_style(option("hint-fg"), option("hint-bg"))
+    selected = choose(rows, styled_rows, targets, highlight)
     if selected is not None:
         label, target = selected
         if mode == "copy":
@@ -327,7 +360,7 @@ def main():
     except subprocess.CalledProcessError as error:
         detail = (error.stderr or "").strip() or f"exit {error.returncode}"
         notify(f"Link picker: {mode} failed ({detail})")
-    except (OSError, curses.error) as error:
+    except (OSError, termios.error) as error:
         notify(f"Link picker: {mode} failed ({error})")
 
 

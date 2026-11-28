@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from picker import hint_labels, hint_positions, visible_targets
+from picker import hint_labels, hint_positions, pane_frame, visible_targets
 
 
 class TargetsTest(unittest.TestCase):
@@ -59,6 +59,16 @@ class TargetsTest(unittest.TestCase):
         names = list(hint_labels(40))[:40]
         self.assertEqual(len(set(names)), 40)
         self.assertTrue(all(len(name) == 2 for name in names))
+
+
+class PaneFrameTest(unittest.TestCase):
+    def test_keeps_background_across_text_and_blank_rows(self):
+        green = "\x1b[48;2;32;54;33m"
+        self.assertEqual(
+            "".join(pane_frame([f"{green}one  ", "     ", "two  ", "\x1b[49mplain"])),
+            f"\x1b[0m\x1b[2J\x1b[1;1H{green}one  "
+            "\x1b[2;1H     \x1b[3;1Htwo  \x1b[4;1H\x1b[49mplain",
+        )
 
 
 if __name__ == "__main__":
