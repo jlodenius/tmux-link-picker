@@ -37,11 +37,11 @@ def clean_url(value):
         value = shorter
 
 
-def existing_path(value, cwd):
+def existing_path(value, cwd, *, bare):
     try:
         path = Path(value).expanduser()
         path = path if path.is_absolute() else cwd / path
-        if path.is_file() or path.is_dir():
+        if path.is_file() or ((not bare or "/" in value) and path.is_dir()):
             return os.path.abspath(path)
     except (OSError, RuntimeError, ValueError):
         pass
@@ -58,11 +58,11 @@ def targets_in(line, cwd):
             value = clean_url(value) if bare else value
             target = value
         elif value not in (".", "..", "/", "~"):
-            target = existing_path(value, cwd)
+            target = existing_path(value, cwd, bare=bare)
             if not target and bare:
                 value = clean_url(value)
                 if value not in ("", ".", "..", "/", "~"):
-                    target = existing_path(value, cwd)
+                    target = existing_path(value, cwd, bare=True)
         else:
             continue
         if target:
@@ -183,34 +183,40 @@ def popup(mode, client, pane, script):
 
 
 def hint_positions(rows, targets, width):
+    protected = set()
     occupied = set()
+    for row, col, label, _ in targets:
+        for offset in range(col, col + columns(label)):
+            extra_rows, cell = divmod(offset, width)
+            if row + extra_rows < len(rows):
+                protected.add((row + extra_rows, cell))
+
     for key, (row, col, label, target) in zip(
         hint_labels(len(targets)), targets, strict=False
     ):
         size = len(key) + 2
-        end = min(columns(rows[row]), width)
-        before = max(0, col - size)
         after = col + columns(label)
-        options = []
-        cell = gap = 0
-        for char in rows[row]:
-            cell += cell_width(char)
-            if cell > col:
-                break
-            gap = gap + 1 if char == " " else 0
-        if gap >= size:
-            options.append(before)
-        if after >= end:
-            options.append(after)
-        options.append(min(col, width - size))
-        options.extend(range(col, width - size + 1))
-        options.extend(range(min(col - 1, width - size), -1, -1))
-        for position in options:
-            cells = {(row, i) for i in range(position, position + size)}
-            if 0 <= position <= width - size and not (cells & occupied):
-                occupied.update(cells)
-                yield key, row, position, label, target
-                break
+        adjacent = (col - size, after)
+        nearby = (*range(col - size - 1, -1, -1), *range(after + 1, width - size + 1))
+        fallback = (
+            *range(min(col, width - size), width - size + 1),
+            *range(width - size + 1),
+        )
+        for positions, blocked in (
+            (adjacent + nearby, occupied | protected),
+            (fallback, occupied),
+        ):
+            for position in positions:
+                if not 0 <= position <= width - size:
+                    continue
+                cells = {(row, i) for i in range(position, position + size)}
+                if not cells & blocked:
+                    occupied.update(cells)
+                    yield key, row, position, label, target
+                    break
+            else:
+                continue
+            break
 
 
 def styled_text(line):

@@ -9,7 +9,8 @@ Vimium-style hints for links and paths visible in the active tmux pane.
 
 Type the highlighted hint to act immediately. Press **Esc** to cancel.
 Supports HTTP(S), `file:///` URLs, and existing files and directories. Quote or backtick
-paths with spaces. Relative paths resolve against the pane’s current directory.
+paths with spaces. Use `./dir`, `dir/`, or a quoted name for a directory.
+Relative paths resolve against the pane’s current directory.
 
 ## Install
 

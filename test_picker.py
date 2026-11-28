@@ -39,6 +39,24 @@ class TargetsTest(unittest.TestCase):
             ],
         )
 
+    def test_bare_directory_names_in_prose_do_not_get_hints(self):
+        directory = self.cwd / "app"
+        directory.mkdir()
+        rows = [
+            "easy way to add maps to your website or app with just an image URL.",
+            f"Use ./app, app/, `{directory}`, or `app`.",
+        ]
+        self.assertEqual(
+            [
+                (row, label, target)
+                for row, _, label, target in visible_targets(rows, rows, self.cwd)
+            ],
+            [
+                (1, label, str(directory))
+                for label in ("./app", "app/", str(directory), "app")
+            ],
+        )
+
     def test_preserves_explicit_url_punctuation_and_ipv6(self):
         url = "http://[::1]/foo?"
         rows = [f"<{url}>"]
@@ -53,6 +71,22 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(
             [(key, col, label) for key, _, col, label, _ in hints],
             [("a", 0, "https://a.org"), ("s", 14, "https://b.org")],
+        )
+
+    def test_prefers_covering_preceding_text_over_the_url(self):
+        url = "https://example.org"
+        rows = [f"GitHub ({url}) at master"]
+        targets = list(visible_targets(rows, rows, self.cwd))
+        self.assertEqual(
+            list(hint_positions(rows, targets, 80)), [("a", 0, 5, url, url)]
+        )
+
+    def test_places_hint_after_a_url_at_the_left_edge(self):
+        url = "https://example.org"
+        rows = [f"{url} is the site"]
+        targets = list(visible_targets(rows, rows, self.cwd))
+        self.assertEqual(
+            list(hint_positions(rows, targets, 80)), [("a", 0, len(url), url, url)]
         )
 
     def test_hint_keys_are_unique_and_unambiguous(self):
