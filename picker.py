@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+import curses
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
+from unicodedata import combining, east_asian_width
 
 URL = re.compile(r"^(?:https?://|file:///)", re.IGNORECASE)
 TARGET = re.compile(
@@ -40,26 +43,71 @@ def existing_path(value, cwd):
     return None
 
 
-def candidates(text, cwd):
-    found = {}
-    for line in reversed(text.splitlines()):
-        for match in TARGET.finditer(line):
-            value = match.group(match.lastgroup)
-            if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in value):
-                continue
-            bare = match.lastgroup in ("url", "bare")
-            if URL.match(value):
-                value = clean_url(value) if bare else value
-                found.setdefault(value, ("LINK", value, value))
-            elif value not in (".", "..", "/", "~"):
-                path = existing_path(value, cwd)
-                if not path and bare:
-                    value = clean_url(value)
-                    if value not in ("", ".", "..", "/", "~"):
-                        path = existing_path(value, cwd)
-                if path:
-                    found.setdefault(path, ("PATH", value, path))
-    return list(found.values())
+def targets_in(line, cwd):
+    for match in TARGET.finditer(line):
+        value = match.group(match.lastgroup)
+        if not value.isprintable():
+            continue
+        bare = match.lastgroup in ("url", "bare")
+        if URL.match(value):
+            value = clean_url(value) if bare else value
+            target = value
+        elif value not in (".", "..", "/", "~"):
+            target = existing_path(value, cwd)
+            if not target and bare:
+                value = clean_url(value)
+                if value not in ("", ".", "..", "/", "~"):
+                    target = existing_path(value, cwd)
+        else:
+            continue
+        if target:
+            yield match.start(match.lastgroup), value, target
+
+
+def logical_rows(rows, joined):
+    row = 0
+    groups = []
+    for line in joined:
+        parts = []
+        remaining = line
+        while row < len(rows):
+            part = rows[row]
+            parts.append((row, len(line) - len(remaining)))
+            row += 1
+            if remaining == part.rstrip(" "):
+                break
+            if not part or not remaining.startswith(part):
+                return [(line, [(i, 0)]) for i, line in enumerate(rows)]
+            remaining = remaining[len(part) :]
+        else:
+            break
+        groups.append((line, parts))
+    if row != len(rows) or len(groups) != len(joined):
+        return [(line, [(i, 0)]) for i, line in enumerate(rows)]
+    return groups
+
+
+def cell_width(char):
+    return 0 if combining(char) else 2 if east_asian_width(char) in "WF" else 1
+
+
+def columns(text):
+    return sum(map(cell_width, text))
+
+
+def visible_targets(rows, joined, cwd):
+    for line, parts in logical_rows(rows, joined):
+        for start, label, target in targets_in(line, cwd):
+            row, offset = next(pair for pair in reversed(parts) if pair[1] <= start)
+            yield row, columns(line[offset:start]), label, target
+
+
+def hint_labels(count):
+    alphabet = "asdfghjklqwertyuiopzxcvbnm"
+    length = 1
+    while len(alphabet) ** length < count:
+        length += 1
+    return ("".join(chars) for chars in product(alphabet, repeat=length))
 
 
 def tmux(*args, **kwargs):
@@ -90,6 +138,15 @@ def bind(script):
 
 
 def popup(mode, client, pane, script):
+    width, height = tmux(
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_width} #{pane_height}",
+        capture_output=True,
+        text=True,
+    ).stdout.split()
     tmux(
         "display-popup",
         "-c",
@@ -97,14 +154,15 @@ def popup(mode, client, pane, script):
         "-t",
         pane,
         "-E",
+        "-B",
+        "-x",
+        "#{popup_pane_left}",
+        "-y",
+        "#{popup_pane_bottom}",
         "-w",
-        "80%",
+        width,
         "-h",
-        "55%",
-        "-b",
-        "rounded",
-        "-T",
-        f" Link picker · {mode.title()} ",
+        height,
         "-d",
         "#{pane_current_path}",
         script,
@@ -113,37 +171,80 @@ def popup(mode, client, pane, script):
     )
 
 
-def choose(targets):
-    rows = "".join(
-        f"{i}\t{kind}  {label}\n" for i, (kind, label, _) in enumerate(targets)
-    )
-    args = [
-        "fzf",
-        "--style=minimal",
-        "--layout=reverse",
-        "--no-sort",
-        "--no-multi",
-        "--delimiter=\t",
-        "--with-nth=2..",
-        "--prompt=›  ",
-        "--pointer=▸",
-        "--info=inline-right",
-        "--header=Enter  select    Tab  hints    Esc  close",
-        "--bind=tab:jump-accept",
-    ]
-    color = option("color")
-    if color:
-        args.append(f"--color={color}")
-    env = dict(os.environ)
-    env.pop("FZF_DEFAULT_OPTS", None)
-    env.pop("FZF_DEFAULT_OPTS_FILE", None)
-    result = subprocess.run(
-        args, input=rows, stdout=subprocess.PIPE, text=True, env=env, check=False
-    )
-    if result.returncode in (1, 130):
-        return None
-    result.check_returncode()
-    return targets[int(result.stdout.split("\t", 1)[0])]
+def hint_positions(rows, targets, width):
+    occupied = set()
+    for key, (row, col, label, target) in zip(
+        hint_labels(len(targets)), targets, strict=False
+    ):
+        size = len(key) + 2
+        end = min(columns(rows[row]), width)
+        before = max(0, col - size)
+        after = col + columns(label)
+        options = []
+        cell = gap = 0
+        for char in rows[row]:
+            cell += cell_width(char)
+            if cell > col:
+                break
+            gap = gap + 1 if char == " " else 0
+        if gap >= size:
+            options.append(before)
+        if after >= end:
+            options.append(after)
+        options.append(min(col, width - size))
+        options.extend(range(col, width - size + 1))
+        options.extend(range(min(col - 1, width - size), -1, -1))
+        for position in options:
+            cells = {(row, i) for i in range(position, position + size)}
+            if 0 <= position <= width - size and not (cells & occupied):
+                occupied.update(cells)
+                yield key, row, position, label, target
+                break
+
+
+def choose(screen, rows, targets):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    highlight = curses.A_REVERSE | curses.A_BOLD
+    if curses.has_colors():
+        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        highlight = curses.color_pair(1) | curses.A_BOLD
+    typed = ""
+    while True:
+        height, width = screen.getmaxyx()
+        visible = [item for item in targets if item[0] < height and item[1] < width]
+        hints = list(hint_positions(rows, visible, width))
+        screen.erase()
+        for row, line in enumerate(rows[:height]):
+            try:
+                screen.addnstr(row, 0, line, width)
+            except curses.error:
+                pass
+        for key, row, col, _, _ in hints:
+            if key.startswith(typed):
+                try:
+                    screen.addstr(row, col, f"[{key}]", highlight)
+                except curses.error:
+                    pass
+        screen.refresh()
+        key = screen.get_wch()
+        if key == curses.KEY_RESIZE:
+            typed = ""
+        elif key == "\x1b":
+            return None
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            typed = typed[:-1]
+        elif isinstance(key, str) and key.isascii() and key.isalpha():
+            attempt = typed + key.lower()
+            for hint, _, _, label, target in hints:
+                if hint == attempt:
+                    return label, target
+            if any(hint.startswith(attempt) for hint, *_ in hints):
+                typed = attempt
+            else:
+                typed = ""
 
 
 def copy(label):
@@ -179,24 +280,30 @@ def open_target(target):
 
 
 def pick(mode, pane):
-    history = tmux(
-        "capture-pane",
-        "-pJ",
-        "-S",
-        "-2000",
-        "-t",
-        pane,
-        capture_output=True,
-        text=True,
-        errors="replace",
-    ).stdout
-    targets = candidates(history, Path.cwd())
+    def capture(flags):
+        return (
+            tmux(
+                "capture-pane",
+                flags,
+                "-t",
+                pane,
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
+            .stdout.removesuffix("\n")
+            .split("\n")
+        )
+
+    rows = capture("-pN")
+    targets = list(visible_targets(rows, capture("-pJ"), Path.cwd()))
     if not targets:
         notify("Link picker: no links or existing paths found")
         return
-    selected = choose(targets)
+    curses.set_escdelay(25)
+    selected = curses.wrapper(choose, rows, targets)
     if selected is not None:
-        _, label, target = selected
+        label, target = selected
         if mode == "copy":
             copy(label)
         else:
@@ -220,8 +327,8 @@ def main():
     except subprocess.CalledProcessError as error:
         detail = (error.stderr or "").strip() or f"exit {error.returncode}"
         notify(f"Link picker: {mode} failed ({detail})")
-    except OSError as error:
-        notify(f"Link picker: {mode} failed ({error.strerror})")
+    except (OSError, curses.error) as error:
+        notify(f"Link picker: {mode} failed ({error})")
 
 
 if __name__ == "__main__":

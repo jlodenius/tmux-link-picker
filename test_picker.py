@@ -2,60 +2,63 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from picker import candidates
+from picker import hint_labels, hint_positions, visible_targets
 
 
-class CandidatesTest(unittest.TestCase):
+class TargetsTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.cwd = Path(directory.name).resolve()
 
-    def test_cleans_file_and_web_urls_from_markdown_and_plain_text(self):
-        local = "file:///tmp/slipp-map-styles.pCTqpR/index.html"
-        web = "https://example.org/report(1).html"
-        text = f"[Preview]({local}).\n[Report]({web}).\nPreview ({local})."
+    def test_hints_mark_each_occurrence_and_strip_markdown_punctuation(self):
+        url = "file:///tmp/slipp-map-styles.pCTqpR/index.html"
+        rows = [f"[Preview]({url}).", f"Preview ({url})."]
         self.assertEqual(
-            candidates(text, self.cwd), [("LINK", local, local), ("LINK", web, web)]
+            list(visible_targets(rows, rows, self.cwd)),
+            [(0, 10, url, url), (1, 9, url, url)],
+        )
+
+    def test_soft_wrapped_url_has_one_hint_at_its_start(self):
+        rows = ["a wide 測 https://ex", "ample.org/a(b)).  ", "next "]
+        joined = ["a wide 測 https://example.org/a(b)).", "next"]
+        url = "https://example.org/a(b)"
+        self.assertEqual(
+            list(visible_targets(rows, joined, self.cwd)), [(0, 10, url, url)]
+        )
+
+    def test_resolves_paths_and_keeps_quoted_punctuation(self):
+        (self.cwd / "notes with spaces).").touch()
+        (self.cwd / "test(1).py").touch()
+        rows = ["Open (./test(1).py). or `notes with spaces).`"]
+        self.assertEqual(
+            [item[2:] for item in visible_targets(rows, rows, self.cwd)],
+            [
+                ("./test(1).py", str(self.cwd / "test(1).py")),
+                ("notes with spaces).", str(self.cwd / "notes with spaces).")),
+            ],
         )
 
     def test_preserves_explicit_url_punctuation_and_ipv6(self):
         url = "http://[::1]/foo?"
-        self.assertEqual(candidates(f"<{url}>", self.cwd), [("LINK", url, url)])
+        rows = [f"<{url}>"]
         self.assertEqual(
-            candidates("[Local](http://[::1]/a(b)).", self.cwd),
-            [("LINK", "http://[::1]/a(b)", "http://[::1]/a(b)")],
+            list(visible_targets(rows, rows, self.cwd)), [(0, 1, url, url)]
         )
 
-    def test_resolves_paths_and_preserves_real_filename_punctuation(self):
-        folder = self.cwd / "src"
-        folder.mkdir()
-        plain = folder / "test(1).py"
-        quoted = folder / "notes with spaces)."
-        plain.touch()
-        quoted.touch()
+    def test_hints_fit_without_overlapping(self):
+        rows = ["https://a.org https://b.org"]
+        targets = list(visible_targets(rows, rows, self.cwd))
+        hints = list(hint_positions(rows, targets, len(rows[0])))
         self.assertEqual(
-            candidates(
-                "Open (./src/test(1).py). or `src/notes with spaces).`", self.cwd
-            ),
-            [
-                ("PATH", "./src/test(1).py", str(plain)),
-                ("PATH", "src/notes with spaces).", str(quoted)),
-            ],
+            [(key, col, label) for key, _, col, label, _ in hints],
+            [("a", 0, "https://a.org"), ("s", 14, "https://b.org")],
         )
 
-    def test_ignores_non_targets(self):
-        self.assertEqual(
-            candidates("missing.txt javascript:alert(1) . .. / ~", self.cwd), []
-        )
-
-    def test_keeps_latest_label_for_duplicate_path(self):
-        path = self.cwd / "README.md"
-        path.touch()
-        self.assertEqual(
-            candidates(f"{path}\n./README.md", self.cwd),
-            [("PATH", "./README.md", str(path))],
-        )
+    def test_hint_keys_are_unique_and_unambiguous(self):
+        names = list(hint_labels(40))[:40]
+        self.assertEqual(len(set(names)), 40)
+        self.assertTrue(all(len(name) == 2 for name in names))
 
 
 if __name__ == "__main__":

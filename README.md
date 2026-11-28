@@ -1,20 +1,20 @@
 # tmux-link-picker
 
-Open or copy links and paths from the active pane and its scrollback.
+Vimium-style hints for links and paths visible in the active tmux pane.
 
 | Key          | Action        |
 | ------------ | ------------- |
 | Prefix + `f` | Open a target |
 | Prefix + `F` | Copy a target |
 
-Type to filter, press **Enter** to select, **Tab** for hint keys, or **Esc** to close.
+Type the highlighted hint to act immediately. Press **Esc** to cancel.
 Supports HTTP(S), `file:///` URLs, and existing files and directories. Quote or backtick
 paths with spaces. Relative paths resolve against the pane’s current directory.
 
 ## Install
 
-Requires tmux 3.4+, Python 3, and fzf 0.60+. The Nix package supplies the picker’s runtime
-dependencies. For TPM or manual installs, make sure `python3` and `fzf` are on tmux’s `PATH`.
+Requires tmux 3.4+ and Python 3.10+ with `curses`. The Nix package supplies its runtime
+dependencies. For TPM or manual installs, make sure `python3` is on tmux’s `PATH`.
 
 - **Copy:** `wl-copy` on Wayland, `xclip` on X11, or `pbcopy` on macOS. Without a helper,
   the picker copies to a tmux buffer.
@@ -74,8 +74,6 @@ Set these options before loading the plugin. The default keys are `f` and `F`.
 set -g @link-picker-open-key f
 set -g @link-picker-copy-key F
 set -g @link-picker-opener helium-open
-set -g @link-picker-color 'prompt:#89b4fa,pointer:#f9e2af'
 ```
 
 Use `off` to skip a binding. The opener must be an executable, not a shell command.
-`@link-picker-color` accepts an fzf `--color` value.
